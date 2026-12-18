@@ -27,6 +27,7 @@ struct Rgb {
 ///
 /// Uses 1/8 the memory of a `Vec<bool>`, which improves cache behavior in the
 /// per-color band-encoding loop that re-reads the opacity mask many times.
+#[derive(Clone, Debug)]
 struct BitMask {
     words: Vec<u64>,
 }
@@ -126,6 +127,92 @@ pub(crate) fn sixel_encode_impl(
     pixel_aspect_ratio: PixelAspectRatio,
     background_mode: BackgroundMode,
 ) -> Result<String> {
+    let image = IndexedImage::quantize(rgba, width, height, opts)?;
+    image.encode_region(0, 0, width, height, pixel_aspect_ratio, background_mode)
+}
+
+/// A quantized image: a palette of at most 256 colors plus one palette index per pixel, and a
+/// transparency mask.
+///
+/// Quantization (palette search and dithering) is the expensive part of SIXEL encoding. Doing it
+/// once with [`IndexedImage::quantize`] allows cheaply encoding any number of sub-regions with
+/// [`IndexedImage::encode_region`], for example to scroll or crop a large image without
+/// re-quantizing it for every frame.
+#[derive(Clone, Debug)]
+pub struct IndexedImage {
+    palette: Vec<Rgb>,
+    indices: Vec<u8>,
+    opacity_mask: BitMask,
+    width: usize,
+    height: usize,
+}
+
+impl IndexedImage {
+    /// Quantize RGBA pixel data (4 bytes per pixel). Pixels with alpha below 128 are transparent.
+    pub fn quantize(rgba: &[u8], width: usize, height: usize, opts: &EncodeOptions) -> Result<Self> {
+        quantize_rgba(rgba, width, height, opts)
+    }
+
+    /// Width in pixels.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Height in pixels.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Whether any pixel is transparent.
+    pub fn has_transparency(&self) -> bool {
+        (0..self.width * self.height).any(|i| !self.opacity_mask.get(i))
+    }
+
+    /// Encode the whole image as a SIXEL string.
+    pub fn encode(&self) -> Result<String> {
+        self.encode_region(0, 0, self.width, self.height, PixelAspectRatio::default(), BackgroundMode::default())
+    }
+
+    /// Encode the pixel rectangle at `x`, `y` with size `width` x `height` as a standalone SIXEL
+    /// string, without quantizing again.
+    ///
+    /// The region does not have to be aligned to 6-pixel SIXEL bands, and it must lie within the
+    /// image.
+    pub fn encode_region(
+        &self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        pixel_aspect_ratio: PixelAspectRatio,
+        background_mode: BackgroundMode,
+    ) -> Result<String> {
+        let fits = |start: usize, len: usize, max: usize| start.checked_add(len).is_some_and(|end| end <= max);
+        if width == 0 || height == 0 || !fits(x, width, self.width) || !fits(y, height, self.height) {
+            return Err(SixelError::InvalidDimensions { width, height });
+        }
+        encode_indexed_to_sixel(
+            &self.palette,
+            &self.indices,
+            &self.opacity_mask,
+            self.width,
+            Region { x, y, width, height },
+            pixel_aspect_ratio,
+            background_mode,
+        )
+    }
+}
+
+/// A pixel rectangle within an indexed image.
+#[derive(Clone, Copy)]
+struct Region {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+fn quantize_rgba(rgba: &[u8], width: usize, height: usize, opts: &EncodeOptions) -> Result<IndexedImage> {
     crate::validate_encode_dimensions(width, height)?;
     if width == 0 || height == 0 {
         return Err(SixelError::InvalidDimensions { width, height });
@@ -165,7 +252,7 @@ pub(crate) fn sixel_encode_impl(
 
     if opaque_count != pixel_count {
         let (palette, indices) = quantize_transparent(&rgb_pixels, &opacity_mask, width, pipeline, diffusion)?;
-        return encode_indexed_to_sixel(&palette, &indices, &opacity_mask, width, height, pixel_aspect_ratio, background_mode);
+        return Ok(IndexedImage { palette, indices, opacity_mask, width, height });
     }
 
     // Apply dithering based on diffusion setting
@@ -191,8 +278,7 @@ pub(crate) fn sixel_encode_impl(
 
     let indices: Vec<u8> = indexed_image.indices().to_vec();
 
-    // Encode to SIXEL with transparency support
-    encode_indexed_to_sixel(&palette, &indices, &opacity_mask, width, height, pixel_aspect_ratio, background_mode)
+    Ok(IndexedImage { palette, indices, opacity_mask, width, height })
 }
 
 /// Quantette has no alpha-mask support. Train its palette only on visible pixels,
@@ -286,11 +372,12 @@ fn encode_indexed_to_sixel(
     palette: &[Rgb],
     indices: &[u8],
     opacity_mask: &BitMask,
-    width: usize,
-    height: usize,
+    stride: usize,
+    region: Region,
     aspect_ratio: PixelAspectRatio,
     background_mode: BackgroundMode,
 ) -> Result<String> {
+    let Region { x: x0, y: top, width, height } = region;
     let mut out = String::new();
 
     // DCS introducer for SIXEL: ESC P p1 ; p2 ; p3 q
@@ -343,8 +430,8 @@ fn encode_indexed_to_sixel(
     let mut colors_used = vec![false; palette_len];
 
     for band in 0..bands {
-        let y0 = band * 6;
-        let y_max = usize::min(y0 + 6, height);
+        let y0 = top + band * 6;
+        let y_max = usize::min(y0 + 6, top + height);
 
         // Reset only the rows touched by the previous band.
         for (color_index, used) in colors_used.iter_mut().enumerate() {
@@ -359,7 +446,7 @@ fn encode_indexed_to_sixel(
         // O(colors x pixels) re-scan with a single O(pixels) pass.
         for y in y0..y_max {
             let bit = 1u8 << (y - y0);
-            let row = y * width;
+            let row = y * stride + x0;
             for x in 0..width {
                 let pixel_idx = row + x;
                 if opacity_mask.get(pixel_idx) {
@@ -442,6 +529,60 @@ fn write_number(out: &mut String, mut n: usize) {
 
 #[cfg(test)]
 mod tests {
+
+    fn gradient(width: usize, height: usize) -> Vec<u8> {
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend([(x * 255 / width) as u8, (y * 255 / height) as u8, ((x + y) % 7 * 30) as u8, 255]);
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn encode_whole_matches_sixel_encode() {
+        let rgba = gradient(23, 19);
+        let opts = EncodeOptions::default();
+        let image = IndexedImage::quantize(&rgba, 23, 19, &opts).unwrap();
+        assert_eq!(image.encode().unwrap(), sixel_encode(&rgba, 23, 19, &opts).unwrap());
+    }
+
+    #[test]
+    fn encode_region_matches_the_pixels_of_the_whole() {
+        use crate::sixel_decode;
+        let (w, h) = (23, 19);
+        let rgba = gradient(w, h);
+        let image = IndexedImage::quantize(&rgba, w, h, &EncodeOptions::default()).unwrap();
+        let whole = sixel_decode(image.encode().unwrap().as_bytes()).unwrap();
+
+        // Not aligned to the 6-pixel bands, on either axis.
+        let (rx, ry, rw, rh) = (5, 4, 11, 9);
+        let region = image
+            .encode_region(rx, ry, rw, rh, PixelAspectRatio::default(), BackgroundMode::default())
+            .unwrap();
+        let region = sixel_decode(region.as_bytes()).unwrap();
+        // The decoder rounds the height up to whole bands.
+        assert_eq!(region.width, rw);
+        assert!(region.height >= rh);
+        for y in 0..rh {
+            for x in 0..rw {
+                let a = ((ry + y) * w + rx + x) * 4;
+                let b = (y * rw + x) * 4;
+                assert_eq!(whole.pixels[a..a + 4], region.pixels[b..b + 4], "pixel {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn encode_region_rejects_out_of_bounds() {
+        let rgba = gradient(8, 8);
+        let image = IndexedImage::quantize(&rgba, 8, 8, &EncodeOptions::default()).unwrap();
+        let (par, bg) = (PixelAspectRatio::default(), BackgroundMode::default());
+        assert!(image.encode_region(4, 0, 5, 8, par, bg).is_err());
+        assert!(image.encode_region(0, 4, 8, 5, par, bg).is_err());
+        assert!(image.encode_region(0, 0, 0, 8, par, bg).is_err());
+    }
     use super::*;
 
     #[test]
