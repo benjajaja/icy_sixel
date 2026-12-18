@@ -14,6 +14,7 @@ libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 
 [dependencies.icy_sixel]
+package = "icy_sixel_indexed"
 path = ".."
 
 [[bin]]
