@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1]
+
+### Fixed
+- The encoder no longer writes a `-` (new line) after the last band. Foot takes it as the start of one more band, which made the image 6 pixels higher than it is.
+
 ## [0.7.0] - 2026-09-06
 
 ### Added
