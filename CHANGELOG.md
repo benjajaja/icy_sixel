@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2]
+
+### Fixed
+- The encoder no longer writes a `$` (carriage return) after the last color of a band, and no `-` for bands after the last one that has something in them. Foot takes a `$` at the very end like a trailing `-`: it does not trim the image, and puts the text cursor at the start of the last band instead of its end.
+
 ## [0.7.1]
 
 ### Fixed
