@@ -429,6 +429,10 @@ fn encode_indexed_to_sixel(
     let mut sixels = vec![0u8; scratch_len];
     let mut colors_used = vec![false; palette_len];
 
+    // The `-` (new line) that is owed to the next band that has something in it. A band after the
+    // last one with colors gets none, since foot takes it as the start of one more band.
+    let mut new_lines = 0usize;
+
     for band in 0..bands {
         let y0 = top + band * 6;
         let y_max = usize::min(y0 + 6, top + height);
@@ -458,9 +462,23 @@ fn encode_indexed_to_sixel(
         }
 
         // Emit each used color, run-length encoding consecutive identical sixels.
+        let mut first_color = true;
         for color_index in 0..palette_len {
             if !colors_used[color_index] {
                 continue; // Skip colors not used in this band
+            }
+
+            if first_color {
+                first_color = false;
+                // A `-` also returns to the start of the line.
+                for _ in 0..new_lines {
+                    out.push('-');
+                }
+                new_lines = 0;
+            } else {
+                // Carriage return to start of band for the next color overlay. Not after the
+                // last color: foot takes a `$` at the very end like a trailing `-`.
+                out.push('$');
             }
 
             // Select color map register
@@ -491,17 +509,9 @@ fn encode_indexed_to_sixel(
                 }
                 x += run_len;
             }
-
-            // Carriage return to start of band for next color overlay
-            out.push('$');
         }
 
-        // Move to next band. Not after the last one: there is nothing to draw after it, and some
-        // terminals (foot) take it as the start of one more band, making the image 6 pixels
-        // higher than it is.
-        if band + 1 < bands {
-            out.push('-');
-        }
+        new_lines += 1;
     }
 
     // String terminator: ESC \
@@ -643,16 +653,40 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    /// Foot takes a `-` after the last band as the start of one more band, and makes the image
-    /// 6 pixels higher than it is.
+    /// Foot takes a `-` after the last band as the start of one more band, and a `$` at the very
+    /// end like it, which makes the image 6 pixels higher than it is. A `-` already returns to the
+    /// start of the line, so there is no `$` before it either.
     #[test]
     #[allow(deprecated)]
-    fn test_encode_has_no_new_line_after_the_last_band() {
-        // 13 pixels are 3 bands, so 2 new lines between them.
-        let rgba = vec![255u8; 4 * 2 * 13];
+    fn test_encode_has_no_new_line_or_return_after_the_last_band() {
+        // 13 pixels are 3 bands, so 2 new lines between them. Two colors in each band.
+        let mut rgba = Vec::new();
+        for y in 0..13 {
+            for x in 0..2 {
+                rgba.extend_from_slice(if (x + y) % 2 == 0 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
+            }
+        }
         let sixel = sixel_encode(&rgba, 2, 13, &EncodeOptions::default()).unwrap();
         assert_eq!(sixel.matches('-').count(), 2);
-        assert!(sixel.ends_with("$\x1b\\"), "{sixel:?}");
+        assert!(!sixel.contains("$-"), "{sixel:?}");
+        assert!(sixel.contains('$'), "{sixel:?}");
+        let body = sixel.strip_suffix("\x1b\\").unwrap();
+        assert!(!body.ends_with(['$', '-']), "{sixel:?}");
+    }
+
+    /// Bands without anything in them after the last one that has something get no `-`.
+    #[test]
+    #[allow(deprecated)]
+    fn test_encode_has_no_new_line_for_transparent_bands_at_the_end() {
+        // 12 pixels are 2 bands, and the second one is transparent.
+        let mut rgba = vec![0u8; 4 * 2 * 12];
+        for pixel in rgba.chunks_exact_mut(4).take(2 * 6) {
+            pixel.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let sixel = sixel_encode(&rgba, 2, 12, &EncodeOptions::default()).unwrap();
+        assert_eq!(sixel.matches('-').count(), 0, "{sixel:?}");
+        let body = sixel.strip_suffix("\x1b\\").unwrap();
+        assert!(!body.ends_with(['$', '-']), "{sixel:?}");
     }
 
     //This test is a compatibility test, the P1 value needs to be 7-9 in order to have square pixels. If it is set to a different value
